@@ -56,7 +56,7 @@ def generate_layout(name:str, total_sec:int, progress_sec:int = "00:00") -> Pane
     
 
 def interface(total: int, interface_ipc:Queue):
-    with Live(generate_layout("Guspire & NUVILICES - Swan (Official Video)", convert_to_standard(total))) as live:
+    with Live() as live:
         while True:
             live.update(generate_layout("Guspire & NUVILICES - Swan (Official Video)", total_sec=convert_to_standard(total), progress_sec=convert_to_standard(interface_ipc.get())))
         

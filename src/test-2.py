@@ -85,7 +85,12 @@ def build_layout(specs:dict) -> Layout:
     
     layout.split_row(
         Layout(left, name="left"),
-        Layout(right, name="right")
+        Layout(name="right")
+    )
+    
+    layout["right"].split_column(
+        Layout(Panel("Now playing blah blah", height=3), name="right_top"),
+        Layout(right, name="right_bottom")
     )
     
     return layout
