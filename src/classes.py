@@ -4,8 +4,10 @@ from rich.layout import Layout
 from rich.panel import Panel
 from rich.align import Align
 from multiprocessing import Process, Queue
+from rich.console import Console as PreConsole
 from enums import Mode
 from random import randint
+from time import sleep
 import readchar as rc
 import os
 import vlc
@@ -13,12 +15,17 @@ import hashlib
 from exceptions import InvalidFile, InvalidParameters, MissingMedia
 from pathlib import Path
 from configparser import ConfigParser
+import rich.box as box
+
+class Console(PreConsole):
+    def clear():
+        os.system("cls")
 
 class Config:
     def __init__(self, path: str):
         self.config = ConfigParser()
         
-        read_files = ConfigParser.read(path)
+        read_files = self.config.read(path)
         if not read_files:
             raise FileNotFoundError
     
@@ -71,8 +78,13 @@ class Track:
     def get_id(self):
         return self.id
     
-    def get_name(self):
-        return self.name
+    def get_name(self, format:bool = False):
+        result = self.name.replace(".mp3", "")
+        
+        if len(result) > 50 and format:
+            result = result[:47] + "..."
+        
+        return result
     
 class Playlist:
     def __init__(self, name:str = "", playlist:list[Track] = [], description:str = ""):
@@ -94,7 +106,7 @@ class Playlist:
         return self.playlist
 
 class PlayerQueue(Playlist):
-    def __init__(self, playlist: Playlist):
+    def __init__(self, playlist: list[Track] = []):
         super().__init__(playlist=playlist)
         
         self.name = "queue"
@@ -121,6 +133,8 @@ class PlayerQueue(Playlist):
         return self.playlist[self.pointer]
     
     def next(self) -> Track:
+        "Shifts the queue pointer and returns the track needed to be played"
+        
         self.pointer = self.mode_actions[self.mode](self.pointer, self.max)
         return self.playlist[self.pointer]
     
@@ -129,18 +143,26 @@ class PlayerQueue(Playlist):
         return self.playlist[self.pointer]
 
 class Player(Process):
-    def __init__(self, io_ipc: Queue, interface_ipc: Queue):
+    def __init__(self, io_player_ipc: Queue, interface_player_ipc: Queue, player_interface_ipc: Queue):
         super().__init__()
         
         self.queue = PlayerQueue()
         self.player: vlc.MediaPlayer = vlc.MediaPlayer()
-        self.io_ipc = io_ipc
-        self.interface_ipc = interface_ipc
+        self.io_ipc = io_player_ipc
+        self.interface_player_ipc = interface_player_ipc
+        self.player_interface_ipc = player_interface_ipc
+        
+        self.five_seconds = 1000 * 5
+        self.volume_quanta = 5
     
     def __init_context_action(self):
         result = {
-            "a":
-        }
+        "a": lambda: self.player.set_time(self.player.get_time() - self.five_seconds),
+        "d": lambda: self.player.set_time(self.player.get_time() + self.five_seconds),
+        "p": lambda: self.player.set_pause(True if self.player.get_state() == vlc.State.Playing else False),
+        "m": lambda: self.player.audio_set_volume(self.player.audio_get_volume() + self.volume_quanta),
+        "n": lambda: self.player.audio_set_volume(self.player.audio_get_volume() - self.volume_quanta)
+    }
     
     def run(self):
         while True:
@@ -150,25 +172,18 @@ class Player(Process):
                 current_track = self.queue.next()
                 media = current_track.get_media()
                 
-                self.interface_ipc.put(("track", current_track.get_name()))
-                self.interface_ipc.put(("total_time", current_track.get_length()))
+                self.player_interface_ipc.put(("track", current_track.get_name()))
+                self.player_interface_ipc.put(("total_time", current_track.get_length()))
                 
                 self.player.set_media(media)
                 self.player.play()
             
-            self.interface_ipc.put("current_time", self.player.get_time())
-            self.interface_ipc.put("state", self.player.get_state())
-            
-            
+            self.player_interface_ipc.put("current_time", self.player.get_time())
+            self.player_interface_ipc.put("state", self.player.get_state())
                 
-                
-            
-            
-            
-            
 class Database:
     def __init__(self, track:Track = None, folder: Path = None, track_path: Path = None):
-        self.tracks: dict = {}
+        self.tracks: dict[str, Track] = {}
         self.playlists: dict[str, list[tuple]] = {}
     
     def add_track(self, track: Track = None, path:Path = None):
@@ -188,7 +203,12 @@ class Database:
             self.tracks[track.get_id()] = track
     
     def get_interface_data(self):
-        pass
+        result = []
+        
+        for track in self.tracks.values():
+            result.append((track.get_name(format=True),))
+        
+        return result
 
 class Interface:
     def __init__(self):
@@ -200,31 +220,42 @@ class Interface:
         }
         
         self.playlist_data = {
-            ""
+            "playlist": [("...",)],
+            "queue": [("...",)] 
         }
+        
+        self.pointer_data = {
+            "playlist": 0,
+            "queue": 0
+        }
+    
+    def set_playlist_data(self, playlist: str, data: list[tuple]):
+        self.playlist_data[playlist] = data
     
     def color(self, text, color):
         return f"[{color}]{text}[/{color}]"
     
-    def build_layout(self, player_data: dict, pointer_data:dict, playlist_data: dict[str, list[tuple[str]]]) -> Layout:
-        playlist_table = Table()
+    def build_layout(self, player_data: dict, playlist_data: dict[str, list[tuple[str]]], pointer_data:dict = None) -> Layout:
+        playlist_table = Table(box=None, show_header=False)
         playlist_table.add_column("Name")
         
         for name, in playlist_data["playlist"]:
             playlist_table.add_row(name)
         
-        queue_table = Table()
+        queue_table = Table(box=None, show_header=False)
         queue_table.add_column("Name")
         
+
         for name, in playlist_data["queue"]:
             queue_table.add_row(name)
+
         
         playback_str = "<<<(A)" + " "*3 + f"Now Playing: {self.color(player_data["track"], "green" if player_data["state"] == vlc.State.Playing else "red")}" + " "*3 + "(D)>>>" + "\n"
         
         #Align all renderables
-        playlist_table = Align.center(playlist_table, vertical="center")
-        queue_table = Align.center(queue_table, vertical="center")
-        playback_str = Align.center(playback_str, vertical="center")
+        playlist_table = Align.center(playlist_table)
+        queue_table = Align.center(queue_table)
+        playback_str = Align.center(playback_str, vertical="middle")
         
         #Panelize
         playlist_panel = Panel(playlist_table, title="Playlist")
@@ -246,25 +277,31 @@ class Interface:
         
         return layout
     
-    def run(self, input_ipc: Queue, interface_ipc: Queue):
+    def run(self, io_interface_ipc: Queue=None, player_interface_ipc: Queue=None):
         with Live() as live:
             while True:
-                pass
+                sleep(1)
+                live.update(self.build_layout(player_data=self.player_data, playlist_data=self.playlist_data))
         
 class Manager:
     def __init__(self):
         self.database = Database()
-        self.config = Config()
+        self.config = Config("assets/config/config.cfg")
         
-        self.__load_database()
+        self.io_interface_ipc = Queue()
+        self.player_inteface_ipc = Queue()
+        self.io_player_ipc = Queue()
+        self.interface_player_ipc = Queue()
+        
+        self.interface = Interface()
+        self.player = Player(io_player_ipc=self.io_player_ipc, interface_player_ipc=self.io_player_ipc, player_interface_ipc=self.player_inteface_ipc)
+        
+        self.database.add_folder("assets/audio")
          
     def __load_database(self):
-        directory = Path(self.config.get("general", "test_tracks_path"))
-        
-        files = [path.resolve() for path in directory.iterdir() if path.is_file()]
-        
-        for file in files:
-            self.database.add_track(track=Track(file))
-
-    def run():
         pass
+
+    def run(self):
+        self.interface.set_playlist_data("playlist", self.database.get_interface_data())
+        
+        self.interface.run()
